@@ -51,6 +51,8 @@ export interface Descartada {
   descricao: string;
   valor: number;
   motivo: string;
+  /** Só o extrato preenche: a tela dele LISTA o que ficou de fora. */
+  data?: string;
 }
 
 export interface ResultadoFatura {

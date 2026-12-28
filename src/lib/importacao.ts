@@ -16,8 +16,13 @@ export interface Transacao {
   valor: number;
 }
 
-/** OFX: blocos <STMTTRN>, com DTPOSTED, TRNAMT e MEMO/NAME. */
-export function parseOFX(texto: string): Transacao[] {
+/**
+ * OFX: blocos <STMTTRN>, com DTPOSTED, TRNAMT e MEMO/NAME — COM O SINAL.
+ *
+ * No extrato de conta o sinal é a informação: negativo é o que saiu. Quem quer
+ * só o módulo usa `parseOFX`.
+ */
+export function lerBlocosOFX(texto: string): Transacao[] {
   const blocos = texto.match(/<STMTTRN>[\s\S]*?<\/STMTTRN>/gi) || [];
   return blocos
     .map((b) => {
@@ -31,10 +36,14 @@ export function parseOFX(texto: string): Transacao[] {
       return {
         data: y && m && d ? `${y}-${m}-${d}` : '',
         descricao: memo.trim(),
-        valor: Math.abs(parseFloat(valorStr)) || 0,
+        valor: parseFloat(valorStr) || 0,
       };
     })
-    .filter((t) => t.data && t.valor > 0);
+    .filter((t) => t.data && t.valor !== 0);
+}
+
+export function parseOFX(texto: string): Transacao[] {
+  return lerBlocosOFX(texto).map((t) => ({ ...t, valor: Math.abs(t.valor) }));
 }
 
 /**

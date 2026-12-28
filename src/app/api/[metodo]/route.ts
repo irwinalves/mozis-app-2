@@ -20,6 +20,8 @@ const METODOS = {
   previewEdicaoSerie: api.previewEdicaoSerie,
   atualizarSerie: api.atualizarSerie,
   analisarFatura: api.analisarFatura,
+  // Só lê: a gravação do extrato é a mesma `lancarFatura`, uma porta só (A21).
+  analisarExtrato: api.analisarExtrato,
   lancarFatura: api.lancarFatura,
   obterImportacao: api.obterImportacao,
   listarImportacoes: api.listarImportacoes,

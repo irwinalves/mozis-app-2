@@ -20,6 +20,9 @@
  * classificação. É o que permite testá-la sem montar uma base.
  */
 
+import { termosDe } from './aprendizado';
+import type { Pessoa } from './pessoas';
+
 export interface LinhaCruzavel {
   data: string;
   descricao: string;
@@ -58,6 +61,8 @@ export type Situacao =
   | { tipo: 'naSerieNova'; linhaDaSerie: number; seq: number; total: number }
   /** Pode já estar lá. Chave fraca — entra desmarcada, com o candidato ao lado. */
   | { tipo: 'suspeita'; lancamentoId: number; descricao: string; data: string }
+  /** Só no extrato: Pix entre os dois. Não é gasto — entra desmarcada. */
+  | { tipo: 'transferencia'; com: Pessoa }
   /** Gasto novo, à vista. */
   | { tipo: 'nova' };
 
@@ -203,6 +208,74 @@ export function cruzar<T extends LinhaCruzavel>(
         seq: parcela.n,
         total: parcela.de,
       },
+    };
+  });
+}
+
+/**
+ * O cruzamento do EXTRATO da conta com o app.
+ *
+ * Não é `cruzar`: ali a chave forte é a parcela, e o extrato não tem parcela.
+ * O que ele tem é a data real do Pix e, às vezes, um nome que coincide com o
+ * do app (`CONDOMINIO RESIDENCIAL` e `Condomínio`). Três diferenças:
+ *
+ * 1. UM PARA UM. Dois Pix de R$ 100 na mesma semana não podem os dois "já
+ *    estar" no mesmo lançamento: o segundo sumiria da revisão sem ninguém ver.
+ *    Por isso os pares são pontuados e o melhor leva.
+ * 2. VALOR QUEBRADO alcança mais dias que valor redondo. R$ 247,18 a sete dias
+ *    de distância é quase certo o mesmo boleto; R$ 100,00 não é.
+ * 3. O NOME em comum aceita valor diferente: é o condomínio que o app gera por
+ *    R$ 1.000,00 e o banco cobrou com multa.
+ *
+ * Tudo aqui sai como `suspeita`, nunca como certeza (C7).
+ */
+export function cruzarExtrato<T extends LinhaCruzavel & { nome: string }>(
+  linhas: T[],
+  candidatos: LancamentoExistente[],
+): LinhaClassificada<T>[] {
+  const pares: { i: number; c: LancamentoExistente; nota: number; dias: number; dif: number }[] =
+    [];
+
+  linhas.forEach((l, i) => {
+    const termos = new Set(termosDe(l.nome).filter((t) => t.length >= 5));
+    for (const c of candidatos) {
+      const dias = diasEntre(c.data, l.data);
+      if (dias > 12) continue;
+      const dif = Math.abs(l.valor - c.valor);
+      const igual = dif < 0.005;
+      const redondo = Math.abs(l.valor % 10) < 0.005;
+      const nomeBate = termosDe(c.descricao).some((t) => termos.has(t));
+      // O banco dá o valor exato; quem arredonda é quem lançou à mão. R$ 18,27
+      // pode estar no app como 18. R$ 45,00 não está como 44,90.
+      const arredondado = c.valor % 1 === 0 && l.valor % 1 !== 0;
+
+      const nota =
+        igual && nomeBate ? 0
+        : igual && dias <= 3 ? 1
+        : igual && !redondo && dias <= 8 ? 2
+        : nomeBate && dif <= c.valor * 0.2 ? 3
+        : arredondado && dif < 1 && dias <= 2 ? 4
+        : null;
+      if (nota !== null) pares.push({ i, c, nota, dias, dif });
+    }
+  });
+
+  pares.sort((a, b) => a.nota - b.nota || a.dias - b.dias || a.dif - b.dif);
+  const daLinha = new Map<number, LancamentoExistente>();
+  const usados = new Set<number>();
+  for (const p of pares) {
+    if (daLinha.has(p.i) || usados.has(p.c.id)) continue;
+    daLinha.set(p.i, p.c);
+    usados.add(p.c.id);
+  }
+
+  return linhas.map((linha, i) => {
+    const c = daLinha.get(i);
+    return {
+      linha,
+      situacao: c
+        ? { tipo: 'suspeita', lancamentoId: c.id, descricao: c.descricao, data: c.data }
+        : { tipo: 'nova' },
     };
   });
 }

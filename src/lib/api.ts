@@ -41,10 +41,13 @@ import {
   type LancamentoNoApp,
 } from './estornosNoApp';
 import { lerFaturaXlsx } from './faturaArquivo';
+import { lerExtrato } from './extrato';
 import {
   cruzar,
+  cruzarExtrato,
   type ParcelaExistente,
   type LancamentoExistente,
+  type Situacao,
 } from './cruzamento';
 
 const MESES_PT = [
@@ -1977,6 +1980,14 @@ export async function atualizarSerie(
 // Importação de fatura
 // ---------------------------------------------------------------------------
 
+/** O arquivo que originou um lote. É o valor de `importacoes.tipo`. */
+export type Documento = 'fatura' | 'extrato';
+
+const CAT_ORIGINAL: Record<Documento, string> = {
+  fatura: 'Fatura do cartão',
+  extrato: 'Extrato da conta',
+};
+
 /**
  * Lê a fatura e cruza com o que já existe. NÃO grava nada.
  *
@@ -2149,6 +2160,7 @@ export async function analisarFatura(arquivoB64: string, nomeArquivo: string) {
   }
 
   return {
+    documento: 'fatura' as Documento,
     arquivo: nomeArquivo,
     total: r.total,
     descartadas: r.descartadas,
@@ -2178,6 +2190,87 @@ export async function analisarFatura(arquivoB64: string, nomeArquivo: string) {
         difValor: app ? arred(c.linha.valor - Number(app.valor)) : null,
         /** Um estorno desta fatura cobre a compra inteira. Entra desmarcada. */
         estornada: estornadas.has(i),
+      };
+    }),
+  };
+}
+
+/**
+ * Lê o extrato da conta e cruza com o que já existe. NÃO grava nada.
+ *
+ * Devolve a MESMA forma de `analisarFatura`, de propósito: a revisão é uma tela
+ * só. O que muda é de onde vem cada coisa — ver `extrato.ts` para o que conta
+ * como gasto e `cruzarExtrato` para o casamento.
+ *
+ * `dono` vem da tela porque o OFX só traz o número da conta, sem nome.
+ */
+export async function analisarExtrato(
+  arquivoB64: string,
+  nomeArquivo: string,
+  dono: Pessoa,
+): Promise<Awaited<ReturnType<typeof analisarFatura>>> {
+  if (dono !== 'Irwin' && dono !== 'Maria') throw new Error('Diga de quem é a conta.');
+
+  const bytes = Buffer.from(arquivoB64, 'base64');
+  // O Itaú declara CHARSET:1252. Ler como UTF-8 trocaria cada acento.
+  const cabecalho = bytes.toString('latin1', 0, 400);
+  const texto = bytes.toString(/UTF-?8/i.test(cabecalho) ? 'utf8' : 'latin1');
+  const r = lerExtrato(texto, dono);
+  if (!r.linhas.length) {
+    throw new Error('Nenhuma saída reconhecida. Confira se o arquivo é o extrato em OFX.');
+  }
+
+  const datas = r.linhas.map((l) => l.data).sort();
+  /* O que entrou por uma FATURA fica de fora dos candidatos: aquilo saiu do
+     cartão, com documento, e não pode ser o mesmo dinheiro que saiu da conta. */
+  const candidatos = await db.execute<
+    LancamentoExistente & Record<string, unknown>
+  >(
+    sql`select l.id, l.data::text as data, l.descricao, l.categoria, l.tipo, l.fonte,
+               l.valor_total::float as valor, l.divisao, l.quem_pagou as "quemPagou",
+               l.gasto_de as "gastoDe", l.serie_id as "serieId"
+        from lancamentos l
+        left join importacoes i on i.id = l.importacao_id
+        where l.data between ${datas[0]}::date - 12 and ${datas[datas.length - 1]}::date + 12
+          and not l.eh_quitacao
+          and i.tipo is distinct from 'fatura'`,
+  );
+  const porId = new Map(candidatos.map((c) => [c.id, c]));
+
+  // As transferências não disputam candidato: não são gasto de ninguém.
+  const cruzadas = new Map(
+    cruzarExtrato(
+      r.linhas.filter((l) => !l.transferenciaPara),
+      candidatos,
+    ).map((c) => [c.linha, c.situacao]),
+  );
+
+  const [plano, idx] = await Promise.all([planoParaSugestao(), indiceDoHistorico()]);
+
+  return {
+    documento: 'extrato',
+    arquivo: nomeArquivo,
+    total: r.total,
+    descartadas: r.descartadas,
+    estornos: [],
+    estornosNoApp: [],
+    linhas: r.linhas.map((l, i) => {
+      const { nome, transferenciaPara, ...linha } = l;
+      const situacao: Situacao = transferenciaPara
+        ? { tipo: 'transferencia', com: transferenciaPara }
+        : (cruzadas.get(l) ?? { tipo: 'nova' });
+      const app = 'lancamentoId' in situacao ? (porId.get(situacao.lancamentoId) ?? null) : null;
+      return {
+        i,
+        ...linha,
+        situacao,
+        app,
+        categoriaSugerida:
+          (app?.categoria as string | undefined) ??
+          sugerirPorHistorico(nome, idx) ??
+          sugerirCategoria(nome, plano),
+        difValor: app ? arred(l.valor - app.valor) : null,
+        estornada: false,
       };
     }),
   };
@@ -2238,6 +2331,7 @@ async function gravarLote(
   impId: number,
   linhas: LinhaParaLancar[],
   pctRenda: number,
+  documento: Documento,
 ) {
   let qtd = 0;
   let total = 0;
@@ -2267,7 +2361,7 @@ async function gravarLote(
     if (ocorrencias.length > 1) {
       const [s] = await tx.execute<{ id: number }>(
         sql`insert into series (tipo, descricao, total, origem)
-            values ('parcelamento', ${l.descricao}, ${ocorrencias.length}, 'fatura')
+            values ('parcelamento', ${l.descricao}, ${ocorrencias.length}, ${documento})
             returning id`,
       );
       serieId = s.id;
@@ -2293,7 +2387,7 @@ async function gravarLote(
         quem_pagou: l.quemPagou,
         pago_irwin: pagoIrwin === null ? null : String(pagoIrwin),
         gasto_de: l.gastoDe || null,
-        fonte: l.origem || 'Cartão',
+        fonte: l.origem || (documento === 'extrato' ? 'Banco' : 'Cartão'),
         serie_id: serieId,
         seq: serieId ? k + 1 : null,
         ref: l.ref ?? null,
@@ -2323,7 +2417,7 @@ async function gravarLote(
              pago_irwin, recorrente, gasto_de, de_fora, serie_id, seq,
              importacao_id, importacao_linha, importacao_pedaco)
           select r.data::date, r.descricao, r.categoria, r.tipo,
-                 'Fatura do cartão', r.fonte, r.valor::numeric, r.divisao,
+                 ${CAT_ORIGINAL[documento]}, r.fonte, r.valor::numeric, r.divisao,
                  r.pct_custom::numeric, r.pct::numeric, r.eh_quitacao,
                  r.quem_pagou, r.pago_irwin::numeric, false, r.gasto_de,
                  r.de_fora, r.serie_id, r.seq, ${impId}, r.ref, r.pedaco
@@ -2370,6 +2464,8 @@ export async function lancarFatura(
   meta: {
     titulo: string;
     arquivo?: string;
+    /** Ausente quer dizer `fatura`, que é o que existia antes do extrato. */
+    documento?: Documento;
     criadaPor?: string | null;
     /** As decisões da revisão, para o lote poder ser reaberto e ajustado. */
     estado?: unknown;
@@ -2380,19 +2476,20 @@ export async function lancarFatura(
   // linha fica fora das duas contas e fora da dívida, e ninguém reconfere 86.
   for (const l of linhas) exigirDonoSeDeFora(l.deFora, l.gastoDe);
   for (const l of linhas) exigirPagador(l.quemPagou);
+  const documento: Documento = meta.documento === 'extrato' ? 'extrato' : 'fatura';
 
   const pctRenda = await pctDaRenda();
 
   return db.transaction(async (tx) => {
     const [imp] = await tx.execute<{ id: number }>(
       sql`insert into importacoes (tipo, titulo, arquivo, criada_por, qtd, total, estado)
-          values ('fatura', ${meta.titulo}, ${meta.arquivo ?? null},
+          values (${documento}, ${meta.titulo}, ${meta.arquivo ?? null},
                   ${meta.criadaPor ?? null}, 0, 0,
                   ${meta.estado === undefined ? null : JSON.stringify(meta.estado)}::jsonb)
           returning id`,
     );
 
-    const r = await gravarLote(tx, imp.id, linhas, pctRenda);
+    const r = await gravarLote(tx, imp.id, linhas, pctRenda, documento);
 
     await tx.execute(
       sql`update importacoes set qtd = ${r.qtd}, total = ${r.total} where id = ${imp.id}`,
@@ -2616,8 +2713,8 @@ export async function ajustarImportacao(
 ) {
   for (const l of mudancas.linhas) exigirPagador(l.quemPagou);
 
-  const [existe] = await db.execute<{ id: number }>(
-    sql`select id from importacoes where id = ${id}`,
+  const [existe] = await db.execute<{ id: number; tipo: string }>(
+    sql`select id, tipo from importacoes where id = ${id}`,
   );
   if (!existe) throw new Error('Importação não encontrada.');
 
@@ -2628,7 +2725,15 @@ export async function ajustarImportacao(
 
   return db.transaction(async (tx) => {
     if (refs.length) await apagarLinhasDe(tx, id, refs);
-    if (mudancas.linhas.length) await gravarLote(tx, id, mudancas.linhas, pctRenda);
+    if (mudancas.linhas.length) {
+      await gravarLote(
+        tx,
+        id,
+        mudancas.linhas,
+        pctRenda,
+        existe.tipo === 'extrato' ? 'extrato' : 'fatura',
+      );
+    }
 
     // `qtd` e `total` são do lote inteiro, não do que passou por aqui: eles
     // descrevem o que existe agora, e o resto do lote continuou existindo.

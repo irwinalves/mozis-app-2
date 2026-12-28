@@ -97,7 +97,7 @@ export default async function PaginaLancar({
              que a tela antiga produzia. */
           inicial ? undefined : (
             <Link href="/importar" className="btn-importar">
-              ↥ Importar fatura do cartão
+              ↥ Importar fatura ou extrato
             </Link>
           )
         }

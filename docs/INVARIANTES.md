@@ -218,6 +218,26 @@ pagamento da própria fatura. Descartar na importação.
 **Se violada:** o pagamento da fatura entra como despesa e **dobra** o mês inteiro do
 cartão.
 
+### A28. No extrato da conta, o sinal é o contrário — e nem toda saída é gasto
+
+**Regra:** no extrato, **negativo é gasto**; na fatura é o oposto. A A13 vale nos dois
+pelo que ela quer dizer, não pelo sinal. Das saídas, duas não são gasto: o **pagamento da
+fatura** é descartado, e o **Pix entre os dois** chega desmarcado, em aba própria. O que
+foi descartado aparece listado, com o motivo.
+
+**Se violada:** o débito da fatura entra como despesa e dobra o mês do cartão. O Pix para
+a Maria vira gasto do Irwin sobre um dinheiro que ela já vai lançar quando gastar.
+
+**O cruzamento é um para um.** Dois Pix de mesmo valor na mesma semana não podem os dois
+"já estar" no mesmo lançamento: o segundo sumiria da revisão em silêncio. E o que entrou
+por uma **fatura** não é candidato, porque aquele dinheiro saiu do cartão.
+
+**A porta é uma só (A21).** A análise é outra, a gravação é a mesma `lancarFatura`, com
+`importacoes.tipo = 'extrato'` — logo, com desfazer.
+
+**Como provar:** `src/lib/extrato.test.ts`. No banco, nenhum lançamento com
+`cat_original = 'Extrato da conta'` pode ter descrição começando por `FATURA`.
+
 ### A14. Poucas categorias, porque a entrada é no celular
 
 **Regra:** o conjunto de categorias é curto de propósito — foi consolidado de 11 para 8

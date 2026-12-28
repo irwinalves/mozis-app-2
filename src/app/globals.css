@@ -1746,6 +1746,11 @@ a.btn-linha {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.sobras-item .motivo {
+  display: block;
+  font-size: 11.5px;
+  color: var(--texto3);
+}
 .sobras-item .vl {
   font-weight: 500;
   font-variant-numeric: tabular-nums;

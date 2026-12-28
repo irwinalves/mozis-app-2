@@ -32,6 +32,7 @@ import type {
   previewConciliacao,
   sobrasDoCiclo,
   LinhaParaLancar,
+  Documento,
 } from '@/lib/api';
 import { brl, comSinal, dataBR, diaMes, lerMoeda, mascaraMoeda, numero } from '@/lib/formato';
 // `DE_FORA` vem do componente compartilhado: a lista de quem pode ser dono de
@@ -88,7 +89,26 @@ const ABAS = [
      o que fazer a respeito na mesma tela. */
   { id: 'est', rotulo: 'Estornos' },
 ] as const;
-type Aba = (typeof ABAS)[number]['id'];
+
+/**
+ * As abas do extrato. Não há parcela nem estorno numa conta corrente; no lugar
+ * entram os Pix entre os dois, que se decide, e o que ficou de fora, que só se
+ * confere — por isso o que foi descartado aparece LISTADO aqui, e não só
+ * contado: num extrato são dezenas de linhas, e "39 descartadas" não deixa
+ * ninguém saber se uma delas era gasto.
+ */
+const ABAS_EXTRATO = [
+  { id: 'app', rotulo: 'Já no app' },
+  { id: 'novos', rotulo: 'Novos' },
+  { id: 'transf', rotulo: 'Entre vocês' },
+  { id: 'fora', rotulo: 'Fora' },
+] as const;
+type Aba = (typeof ABAS)[number]['id'] | (typeof ABAS_EXTRATO)[number]['id'];
+
+/** Lote gravado antes do extrato existir não tem o campo: é fatura. */
+const ehExtrato = (a: Analise | null | undefined) => a?.documento === 'extrato';
+/** De onde o dinheiro saiu, por documento. */
+const origemDe = (extrato: boolean) => (extrato ? 'Banco' : 'Cartão');
 
 /**
  * A divisão com que cada linha nasce.
@@ -246,6 +266,9 @@ export function Importador({
   const router = useRouter();
 
   const [arquivo, setArquivo] = useState<File | null>(null);
+  const [documento, setDocumento] = useState<Documento>('fatura');
+  /** De quem é a conta do extrato. O OFX só traz o número, sem nome. */
+  const [donoConta, setDonoConta] = useState<Pessoa | null>(eu);
   const [padraoDivisao, setPadraoDivisao] = useState<string>(
     edicao?.salvo.padraoDivisao ?? PADRAO_PAGADOR,
   );
@@ -301,10 +324,13 @@ export function Importador({
   async function analisar() {
     if (!arquivo) return;
     setErro('');
-    setOcupado('Lendo a fatura…');
+    const extrato = documento === 'extrato';
+    setOcupado(extrato ? 'Lendo o extrato…' : 'Lendo a fatura…');
     try {
       const b64 = await paraBase64(arquivo);
-      const a = await rpc('analisarFatura', b64, arquivo.name);
+      const a = extrato
+        ? await rpc('analisarExtrato', b64, arquivo.name, donoConta)
+        : await rpc('analisarFatura', b64, arquivo.name);
       const inicial: Record<number, Estado> = {};
       for (const l of a.linhas) {
         const quemPagou = l.quemPagou ?? '';
@@ -319,7 +345,8 @@ export function Importador({
           marcada:
             !l.estornada &&
             (l.situacao.tipo === 'nova' || l.situacao.tipo === 'novaSerie') &&
-            doDono(quemPagou, donoMarcar),
+            // A conta é de um só, então no extrato esse corte não existe.
+            (extrato || doDono(quemPagou, donoMarcar)),
           descricao: '',
           grupo: l.categoriaSugerida,
           divisao: divisaoInicial(padraoDivisao, quemPagou),
@@ -329,7 +356,7 @@ export function Importador({
           gastoDe: '',
           tipo: tipoDoGrupo.get(l.categoriaSugerida) ?? 'Variável',
           tipoManual: false,
-          origem: 'Cartão',
+          origem: origemDe(extrato),
           dataEditada: null,
           aberta: false,
           forcadaNova: false,
@@ -356,7 +383,7 @@ export function Importador({
   // `est` entra na dependência porque `forcadaNova` e `abaTravada` mudam a aba
   // de uma linha.
   const porAba = useMemo(() => {
-    const m: Record<Aba, Linha[]> = { app: [], parc: [], novos: [], est: [] };
+    const m: Record<Aba, Linha[]> = { app: [], parc: [], novos: [], est: [], transf: [], fora: [] };
     for (const l of analise?.linhas ?? []) m[abaDe(l, est[l.i])].push(l);
     return m;
   }, [analise, est]);
@@ -539,6 +566,7 @@ export function Importador({
         const r = await rpc('lancarFatura', paraLancar(), {
           titulo: tituloDa(analise),
           arquivo: analise.arquivo,
+          documento: analise.documento,
           criadaPor: eu,
           estado: salvo,
         });
@@ -555,6 +583,7 @@ export function Importador({
   // -------------------------------------------------------------------------
 
   if (!analise) {
+    const podeAnalisar = !!arquivo && !ocupado && (documento === 'fatura' || !!donoConta);
     return (
       <>
         <div className="conteudo">
@@ -565,27 +594,65 @@ export function Importador({
               <div className="campo">
                 <label>O que é este arquivo</label>
                 <div className="seg">
-                  <button type="button" className="on">
-                    Cartão de crédito
-                  </button>
-                  <button type="button" disabled title="Ainda não">
-                    Conta corrente
-                  </button>
+                  {(
+                    [
+                      ['fatura', 'Cartão de crédito'],
+                      ['extrato', 'Conta corrente'],
+                    ] as const
+                  ).map(([v, rotulo]) => (
+                    <button
+                      key={v}
+                      type="button"
+                      className={documento === v ? 'on' : ''}
+                      aria-pressed={documento === v}
+                      onClick={() => {
+                        if (v === documento) return;
+                        setDocumento(v);
+                        // O arquivo escolhido era do outro tipo.
+                        setArquivo(null);
+                        setErro('');
+                      }}
+                    >
+                      {rotulo}
+                    </button>
+                  ))}
                 </div>
                 {/* C7 — a tela pergunta em vez de adivinhar. No cartão o gasto
                     é POSITIVO; no extrato de conta é negativo. Aplicar a regra
                     errada não dá erro: descarta tudo que interessa, calado. */}
-                <div className="dica">
-                  O extrato de conta ainda não entra — ele vem em <code>.xls</code> antigo, que
-                  precisa de outra biblioteca.
-                </div>
+                {documento === 'extrato' && (
+                  <div className="dica">
+                    No Itaú: ver extrato → período → salvar como → <b>salvar em OFX</b>. O
+                    pagamento da fatura fica de fora, porque as compras dela já entram pelo cartão.
+                  </div>
+                )}
               </div>
 
+              {documento === 'extrato' && (
+                <div className="campo">
+                  <label>De quem é a conta</label>
+                  <div className="seg">
+                    {(['Irwin', 'Maria'] as const).map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        className={donoConta === q ? 'on' : ''}
+                        aria-pressed={donoConta === q}
+                        onClick={() => setDonoConta(q)}
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="campo">
-                <label>Arquivo da fatura</label>
+                <label>{documento === 'extrato' ? 'Arquivo do extrato' : 'Arquivo da fatura'}</label>
                 <input
+                  key={documento}
                   type="file"
-                  accept=".xlsx"
+                  accept={documento === 'extrato' ? '.ofx' : '.xlsx'}
                   onChange={(ev) => setArquivo(ev.target.files?.[0] ?? null)}
                 />
                 {arquivo && <div className="dica">{arquivo.name}</div>}
@@ -611,8 +678,9 @@ export function Importador({
                   ))}
                 </div>
                 <div className="dica">
-                  Cada linha pode ser mudada depois. O padrão é <b>de quem pagou</b> porque o
-                  cartão é individual e a maioria é compra de um só.
+                  Cada linha pode ser mudada depois. O padrão é <b>de quem pagou</b> porque{' '}
+                  {documento === 'extrato' ? 'a conta' : 'o cartão'} é individual e a maioria é
+                  compra de um só.
                 </div>
               </div>
             </div>
@@ -621,16 +689,18 @@ export function Importador({
 
         <div className="barra-acao">
           <button
-            className={`btn-full ${arquivo && !ocupado ? 'valido' : ''}`}
-            disabled={!arquivo || !!ocupado}
+            className={`btn-full ${podeAnalisar ? 'valido' : ''}`}
+            disabled={!podeAnalisar}
             onClick={analisar}
           >
-            {ocupado || 'Analisar fatura'}
+            {ocupado || (documento === 'extrato' ? 'Analisar extrato' : 'Analisar fatura')}
           </button>
         </div>
       </>
     );
   }
+
+  const extrato = ehExtrato(analise);
 
   /* O filtro é LENTE: muda o que está na tela, nunca o que vai ser gravado.
      O rodapé continua somando `marcadas`, que não passa por aqui. */
@@ -651,8 +721,9 @@ export function Importador({
             </div>
             {analise.descartadas.length > 0 && (
               <div className="l3">
-                {analise.descartadas.length} descartadas: pagamento da fatura, estorno e crédito
-                não são gasto novo.
+                {extrato
+                  ? `${analise.descartadas.length} ficaram de fora: dinheiro que entrou e pagamento da fatura não são gasto.`
+                  : `${analise.descartadas.length} descartadas: pagamento da fatura, estorno e crédito não são gasto novo.`}
               </div>
             )}
           </div>
@@ -733,7 +804,7 @@ export function Importador({
           )}
 
           <div className="abas">
-            {ABAS.map((a) => (
+            {(extrato ? ABAS_EXTRATO : ABAS).map((a) => (
               <button
                 key={a.id}
                 type="button"
@@ -741,7 +812,13 @@ export function Importador({
                 onClick={() => setAba(a.id)}
               >
                 {a.rotulo}
-                <b>{a.id === 'est' ? (analise.estornos ?? []).length : porAba[a.id].length}</b>
+                <b>
+                  {a.id === 'est'
+                    ? (analise.estornos ?? []).length
+                    : a.id === 'fora'
+                      ? analise.descartadas.length
+                      : porAba[a.id].length}
+                </b>
               </button>
             ))}
           </div>
@@ -749,7 +826,19 @@ export function Importador({
           {aba === 'app' && (
             <div className="dica dica-aba">
               Nada aqui será lançado de novo. Confira, e onde o valor divergir você pode adotar o
-              da fatura — isso muda o acerto do mês.
+              {extrato ? 'do extrato' : 'da fatura'} — isso muda o acerto do mês.
+            </div>
+          )}
+          {aba === 'transf' && (
+            <div className="dica dica-aba">
+              Pix para um de vocês dois: dinheiro trocando de bolso, <b>não é gasto</b>, e por isso
+              nada aqui sobe. O banco corta o nome, então confira — se for outra pessoa, marque a
+              linha e ela entra como gasto.
+            </div>
+          )}
+          {aba === 'fora' && (
+            <div className="dica dica-aba">
+              O que o extrato traz e não é gasto. Nada aqui é lançado.
             </div>
           )}
           {aba === 'parc' && (
@@ -778,6 +867,8 @@ export function Importador({
               est={est}
               onTrocar={trocar}
             />
+          ) : aba === 'fora' ? (
+            <ForaDoExtrato analise={analise} />
           ) : (
           <div className="card" style={{ paddingTop: 6, paddingBottom: 6 }}>
             <div className="titulo-lista">
@@ -808,6 +899,7 @@ export function Importador({
                   opcoes={opcoes}
                   eu={eu}
                   padraoDivisao={padraoDivisao}
+                  extrato={extrato}
                   onTrocar={(m) => trocar(l.i, m)}
                 />
               ))
@@ -819,7 +911,7 @@ export function Importador({
               uma PARTIÇÃO da fatura — 36 + 4 + 46 + 8 fecha o arquivo. Isto é
               de outro universo, lançamentos do app sem caixinha, e numa aba o
               número dele pareceria somar com os outros. */}
-          {aba === 'app' && (
+          {aba === 'app' && !extrato && (
             <SobrasDoCiclo analise={analise} importacaoId={edicao?.id ?? null} />
           )}
         </div>
@@ -831,7 +923,7 @@ export function Importador({
             <span>⚠</span>
             <div>
               {naoFecham.length === 1 ? 'Uma linha dividida não fecha' : `${naoFecham.length} linhas divididas não fecham`}{' '}
-              com o valor da fatura. Gravar assim <b>criaria ou perderia dinheiro</b> sem aparecer
+              com o valor {extrato ? 'do extrato' : 'da fatura'}. Gravar assim <b>criaria ou perderia dinheiro</b> sem aparecer
               em lugar nenhum.
             </div>
           </div>
@@ -1002,6 +1094,38 @@ function AchadoNoAppUI({
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+/** O que o extrato traz e não vira gasto, com o motivo. Só leitura. */
+function ForaDoExtrato({ analise }: { analise: Analise }) {
+  if (!analise.descartadas.length) {
+    return (
+      <div className="card">
+        <div className="vazio">Tudo neste extrato é saída.</div>
+      </div>
+    );
+  }
+  return (
+    <div className="card">
+      {analise.descartadas.map((d) => {
+        const { dia, mes } = d.data ? diaMes(d.data) : { dia: '', mes: '' };
+        return (
+          <div key={d.linha} className="sobras-item">
+            <span className="dt">
+              {dia}
+              <br />
+              {mes}
+            </span>
+            <span className="nm">
+              {d.descricao}
+              <small className="motivo">{d.motivo}</small>
+            </span>
+            <span className="vl">{comSinal(d.valor)}</span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1370,6 +1494,7 @@ function LinhaFatura({
   opcoes,
   eu,
   padraoDivisao,
+  extrato,
   onTrocar,
 }: {
   linha: Linha;
@@ -1377,6 +1502,7 @@ function LinhaFatura({
   opcoes: Opcoes;
   eu: Pessoa | null;
   padraoDivisao: string;
+  extrato: boolean;
   onTrocar: (m: Partial<Estado>) => void;
 }) {
   const { dia, mes } = diaMes(l.data);
@@ -1386,7 +1512,8 @@ function LinhaFatura({
   const serie = !e.forcadaNova && s.tipo === 'novaSerie' ? s.parcelas : null;
   const naSerie = !e.forcadaNova && s.tipo === 'naSerieNova' ? s : null;
   const nome = e.descricao.trim() || l.descricao;
-  const editada = foiEditada(l, e, padraoDivisao);
+  const editada = foiEditada(l, e, padraoDivisao, origemDe(extrato));
+  const noDoc = extrato ? 'no extrato' : 'na fatura';
 
   // A divergência é medida contra o valor que o app tem AGORA — depois de uma
   // conciliação ela some, e some sozinha.
@@ -1479,6 +1606,8 @@ function LinhaFatura({
               ? s.tipo === 'jaLancado'
                 ? `já no app · ${s.serieDescricao} ${s.seq}/${s.total}`
                 : 'pode já estar no app'
+              : s.tipo === 'transferencia' && !e.marcada
+              ? `Pix para ${s.com} · não é gasto`
               : naSerie
                 ? `já entra na série da parcela 1/${naSerie.total} desta fatura`
                 : serie
@@ -1501,7 +1630,7 @@ function LinhaFatura({
           {/* O lado da FATURA em tom de observação, e os campos preenchidos com
               o que o app já tem: a tela mostra de onde veio cada número. */}
           <div className="da-fatura">
-            na fatura · {dataBR(l.data)} · {l.descricao}
+            {noDoc} · {dataBR(l.data)} · {l.descricao}
             {l.nomeCartao ? ` · ${l.nomeCartao}` : ''}
             {l.cartao ? ` · ${l.cartao}` : ''}
           </div>
@@ -1512,6 +1641,7 @@ function LinhaFatura({
               app={app}
               valorApp={e.valorApp}
               suspeita={s.tipo === 'suspeita'}
+              extrato={extrato}
               eu={eu}
               onConciliou={(v) => onTrocar({ valorApp: v })}
               // Vira gasto novo, mas fica ONDE ESTÁ até ser fechada: quem
@@ -1610,7 +1740,7 @@ function LinhaFatura({
                 </div>
                 {e.descricao.trim() && (
                   <div className="dica">
-                    na fatura: {l.descricao} ·{' '}
+                    {noDoc}: {l.descricao} ·{' '}
                     <button
                       type="button"
                       className="link"
@@ -1665,7 +1795,7 @@ function LinhaFatura({
                 </div>
                 {e.valorLiquido !== null && (
                   <div className="dica">
-                    na fatura: {brl(l.valor)} ·{' '}
+                    {noDoc}: {brl(l.valor)} ·{' '}
                     <button
                       type="button"
                       className="link"
@@ -1736,9 +1866,9 @@ function LinhaFatura({
                       isso importa: se alguém trocou a origem à mão depois da
                       importação, a correção em lote preserva em vez de carimbar
                       `Cartão` por cima (A17). Só aparece quando foge do esperado. */}
-                  {e.origem !== 'Cartão' && (
+                  {e.origem !== origemDe(extrato) && (
                     <p className="nota">
-                      Esta linha está gravada como <b>{e.origem}</b>, e não Cartão. Fica como está.
+                      Esta linha está gravada como <b>{e.origem}</b>, e não {origemDe(extrato)}. Fica como está.
                     </p>
                   )}
 
@@ -1954,6 +2084,7 @@ function Conciliacao({
   app,
   valorApp,
   suspeita,
+  extrato,
   eu,
   onConciliou,
   onNova,
@@ -1962,6 +2093,7 @@ function Conciliacao({
   app: LadoApp;
   valorApp: number | null;
   suspeita: boolean;
+  extrato: boolean;
   eu: Pessoa | null;
   onConciliou: (v: number) => void;
   onNova: () => void;
@@ -2003,7 +2135,7 @@ function Conciliacao({
         <div className="aviso" style={{ marginTop: 0 }}>
           <span>⚠</span>
           <div>
-            <b>É palpite.</b> Casou só por valor e data próxima — a descrição não bate. Confira
+            <b>É palpite.</b> Casou por {extrato ? 'valor, data ou nome parecido' : 'valor e data próxima — a descrição não bate'}. Confira
             antes de tratar como o mesmo gasto.
           </div>
         </div>
@@ -2044,13 +2176,14 @@ function Conciliacao({
       {Math.abs(dif) >= 0.005 ? (
         <>
           <div className="dica" style={{ marginTop: 9 }}>
-            A fatura diz <b>{brl(l.valor)}</b>, o app tem <b>{brl(valorApp ?? 0)}</b> —{' '}
-            {comSinal(dif)}. Costuma ser arredondamento na hora de lançar à mão.
+            {extrato ? 'O extrato' : 'A fatura'} diz <b>{brl(l.valor)}</b>, o app tem <b>{brl(valorApp ?? 0)}</b> —{' '}
+            {comSinal(dif)}.
+            {!extrato && ' Costuma ser arredondamento na hora de lançar à mão.'}
           </div>
 
           {!prev ? (
             <button type="button" className="btn-linha" disabled={ocupado} onClick={pedirPreview}>
-              {ocupado ? 'Calculando…' : 'Adotar o valor da fatura'}
+              {ocupado ? 'Calculando…' : `Adotar o valor ${extrato ? 'do extrato' : 'da fatura'}`}
             </button>
           ) : (
             <div className="prev">
@@ -2383,6 +2516,7 @@ function abaDe(l: Linha, e: Estado | undefined): Aba {
   if (e?.forcadaNova) return 'novos';
   const s = l.situacao;
   if (s.tipo === 'jaLancado' || s.tipo === 'suspeita') return 'app';
+  if (s.tipo === 'transferencia') return 'transf';
   if (s.tipo === 'novaSerie' || s.tipo === 'naSerieNova') return 'parc';
   return 'novos';
 }
@@ -2406,7 +2540,7 @@ function divisaoInicial(padrao: string, quemPagou: string): string {
 }
 
 /** Se alguém mexeu na linha, para o selo `editada` na lista. */
-function foiEditada(l: Linha, e: Estado, padrao: string): boolean {
+function foiEditada(l: Linha, e: Estado, padrao: string, origem: string): boolean {
   const quem = l.quemPagou ?? '';
   return (
     !!e.descricao.trim() ||
@@ -2416,7 +2550,7 @@ function foiEditada(l: Linha, e: Estado, padrao: string): boolean {
     !!e.gastoDe ||
     !!e.dataEditada ||
     e.valorLiquido !== null ||
-    e.origem !== 'Cartão' ||
+    e.origem !== origem ||
     e.divisao !== divisaoInicial(padrao, quem)
   );
 }
@@ -2577,6 +2711,12 @@ const arred = (v: number) => Math.round(v * 100) / 100;
 function tituloDa(a: Analise): string {
   const datas = a.linhas.map((l) => l.data).sort();
   const ultima = datas[datas.length - 1] ?? '';
+  if (ehExtrato(a) && ultima) {
+    // Um extrato cobre o período que a pessoa pediu, não um ciclo: diz os dois.
+    const de = dataBR(datas[0]).slice(3);
+    const ate = dataBR(ultima).slice(3);
+    return `Extrato da conta · ${de === ate ? ate : `${de} a ${ate}`}`;
+  }
   const mes = ultima ? dataBR(ultima).slice(3) : '';
   return `Fatura do cartão${mes ? ` · ${mes}` : ''}`;
 }

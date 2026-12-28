@@ -147,6 +147,7 @@ de publicar: é o arquivo que guarda o dinheiro de verdade.
 | `src/lib/lancamentos.ts` | Lógica pura portada do Apps Script. 20 testes |
 | `src/lib/api.ts` | Os métodos que o front chama |
 | `src/lib/importacao.ts` | Parsers OFX/CSV/PDF |
+| `src/lib/extrato.ts` | O extrato da conta: sinal, data do Pix, o que não é gasto |
 | `src/lib/recorrencias.ts` | Gerador idempotente, com guarda anti-duplicata |
 | `src/app/route.ts` | Serve o `Form.html` e injeta o que falta |
 | `src/app/api/[metodo]/route.ts` | Rota única de RPC — a lista de métodos é a allowlist |
